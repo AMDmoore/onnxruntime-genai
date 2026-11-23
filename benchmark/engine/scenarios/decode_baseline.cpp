@@ -37,6 +37,27 @@ bool IsAllowedConcurrency(int concurrency) {
   return concurrency == 1 || concurrency == 2 || concurrency == 4 || concurrency == 8;
 }
 
+const char* FinishReasonName(OgaFinishReason reason) {
+  switch (reason) {
+    case OgaFinishReason_None:
+      return "None";
+    case OgaFinishReason_Eos:
+      return "Eos";
+    case OgaFinishReason_StopString:
+      return "StopString";
+    case OgaFinishReason_MaxGeneratedTokens:
+      return "MaxGeneratedTokens";
+    case OgaFinishReason_MaxSessionTokens:
+      return "MaxSessionTokens";
+    case OgaFinishReason_Cancelled:
+      return "Cancelled";
+    case OgaFinishReason_Failed:
+      return "Failed";
+    default:
+      return "Unknown";
+  }
+}
+
 }  // namespace
 
 // Self-registers with ScenarioBase::Create so the dispatcher picks this up automatically.
@@ -51,12 +72,29 @@ void DecodeBaselineScenario::ValidateConfig(const ScenarioConfig& config) const 
   if (!IsAllowedConcurrency(config.concurrency)) {
     throw std::invalid_argument("decode_baseline requires concurrency in [1,2,4,8]");
   }
+  if (config.warmup_runs + config.measured_runs < 1) {
+    throw std::invalid_argument("decode_baseline requires at least one warmup or measured run");
+  }
 }
 
 ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& config, const BenchmarkContext&) const {
   const std::string log_tag = Name();
   const std::string tag = "[" + log_tag + "] ";
   const bool use_prompt_file = !config.prompt_file.empty();
+  // ENGINE_BENCH_PROGRESS: 1 = periodic progress line, 2 = additionally one line per engine step.
+  const char* progress_env = std::getenv("ENGINE_BENCH_PROGRESS");
+  const int progress_level = progress_env != nullptr ? std::atoi(progress_env) : 0;
+  const bool progress_logging = progress_level >= 1;
+  // ENGINE_BENCH_MIN_TOKENS=1 suppresses EOS until generation_tokens are produced.
+  const char* min_tokens_env = std::getenv("ENGINE_BENCH_MIN_TOKENS");
+  const bool force_min_tokens = min_tokens_env != nullptr && min_tokens_env[0] == '1';
+  // ENGINE_BENCH_PRINT_TOKENS=1 prints the generated token ids of each turn.
+  const char* print_tokens_env = std::getenv("ENGINE_BENCH_PRINT_TOKENS");
+  const bool print_tokens = print_tokens_env != nullptr && print_tokens_env[0] == '1';
+  // ENGINE_BENCH_VARY_PROMPT=1 perturbs every 32nd token of request i's prompt (i > 0) so
+  // concurrent requests carry different state.
+  const char* vary_prompt_env = std::getenv("ENGINE_BENCH_VARY_PROMPT");
+  const bool vary_prompt = vary_prompt_env != nullptr && vary_prompt_env[0] == '1';
 
   std::cout << tag << "Execute start: model_path='" << config.model_path
             << "', provider='" << config.execution_provider
@@ -128,6 +166,11 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
       auto& request_state = request_states[static_cast<size_t>(i)];
       request_state.tokens.assign(
           prompt_tokens->SequenceData(0), prompt_tokens->SequenceData(0) + prompt_token_count);
+      if (vary_prompt && i > 0) {
+        for (size_t pos = 16; pos < prompt_token_count; pos += 32) {
+          request_state.tokens[pos] += static_cast<int32_t>(97 * i);
+        }
+      }
 
       requests.emplace_back(
           engineResources.engine->CreateRequest(request_options.back().get()));
@@ -137,23 +180,58 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
       if (engineResources.uses_dynamic_batching) {
         turn_options.back()->SetSeed(kRandomSeed);
       }
+      if (force_min_tokens) {
+        turn_options.back()->SetMinGeneratedTokens(static_cast<uint64_t>(config.generation_tokens));
+      }
       requests.back()->BeginTurn(
-          prompt_tokens->SequenceData(0), prompt_token_count,
+          request_state.tokens.data(), prompt_token_count,
           turn_options.back().get());
     }
 
     auto event_buffer = engineResources.engine->CreateEventBuffer(
         static_cast<size_t>(config.concurrency));
     size_t consecutive_retries = 0;
+    size_t engine_steps = 0;
+    auto last_progress = run_start;
+    auto step_start = run_start;
     while (engineResources.engine->HasPendingRequests()) {
+      step_start = std::chrono::steady_clock::now();
       const size_t event_count = engineResources.engine->Run(
           *event_buffer);
       const auto now = std::chrono::steady_clock::now();
+      ++engine_steps;
+      if (progress_level >= 2) {
+        std::cout << tag << "step " << engine_steps << ": dt_ms="
+                  << std::chrono::duration<double, std::milli>(now - step_start).count()
+                  << ", events=" << event_count << ", generated_tokens=" << generated_tokens
+                  << ", elapsed_s=" << std::chrono::duration<double>(now - run_start).count() << std::endl;
+      }
+      if (progress_logging && now - last_progress >= std::chrono::seconds(30)) {
+        last_progress = now;
+        std::cout << tag << "progress: engine_steps=" << engine_steps << ", generated_tokens=" << generated_tokens
+                  << ", elapsed_s=" << std::chrono::duration<double>(now - run_start).count() << std::endl;
+      }
       for (size_t event_index = 0; event_index < event_count; ++event_index) {
         const auto& event = *event_buffer->Get(event_index);
         if (!RequireRequestEvent(
                 event, Name(), consecutive_retries)) {
           continue;
+        }
+        if ((event.Flags() & OgaEngineEventFlag_Failed) != 0) {
+          std::string detail = tag + "request failed: error_code=" +
+                               std::to_string(static_cast<int>(event.ErrorCode())) +
+                               ", finish_reason=" + std::to_string(static_cast<int>(event.FinishReason())) +
+                               ", generated_tokens=" + std::to_string(generated_tokens) +
+                               ", elapsed_s=" +
+                               std::to_string(std::chrono::duration<double>(now - run_start).count());
+          // An unhealthy Engine rethrows its fatal error on the next call; surface its message.
+          try {
+            auto diagnostic_buffer = engineResources.engine->CreateEventBuffer(1);
+            engineResources.engine->Run(*diagnostic_buffer);
+          } catch (const std::exception& error) {
+            detail += "; engine error: " + std::string(error.what());
+          }
+          throw std::runtime_error(detail);
         }
         const auto state_it =
             request_states_by_request.find(&event.Request()->get());
@@ -182,6 +260,32 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
 
           request_state->last_token_time = now;
         }
+
+        if ((event.Flags() & OgaEngineEventFlag_TurnFinished) != 0) {
+          const auto reason = event.FinishReason();
+          const size_t produced = request_state->tokens.size() - prompt_token_count;
+          const auto& usage = event.Usage();
+          std::cout << tag << "turn finished: finish_reason=" << FinishReasonName(reason)
+                    << ", generated_tokens=" << produced
+                    << ", usage_prompt=" << usage.PromptTokens()
+                    << ", usage_generated=" << usage.GeneratedTokens()
+                    << ", usage_cached_prompt=" << usage.CachedPromptTokens()
+                    << ", elapsed_s=" << std::chrono::duration<double>(now - run_start).count() << std::endl;
+          if (print_tokens) {
+            std::cout << tag << "generated_token_ids:";
+            for (size_t i = prompt_token_count; i < request_state->tokens.size(); ++i)
+              std::cout << ' ' << request_state->tokens[i];
+            std::cout << std::endl;
+          }
+          // Stop at the first early finish so a long prefill is not repeated for nothing.
+          if (produced < static_cast<size_t>(config.generation_tokens) &&
+              reason != OgaFinishReason_MaxGeneratedTokens && reason != OgaFinishReason_MaxSessionTokens) {
+            throw std::runtime_error(
+                tag + "turn finished early: finish_reason=" + FinishReasonName(reason) +
+                ", generated_tokens=" + std::to_string(produced) + " of " +
+                std::to_string(config.generation_tokens) + ", prompt_tokens=" + std::to_string(prompt_token_count));
+          }
+        }
       }
     }
     for (const auto& request : requests) {
@@ -197,8 +301,13 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
               << (is_warmup ? config.warmup_runs : config.measured_runs)
               << " complete: generated_tokens=" << generated_tokens
               << ", elapsed_ms=" << run_elapsed_ms
-              << ", tokens_per_s=" << tokens_per_s
-              << std::endl;
+              << ", tokens_per_s=" << tokens_per_s;
+    for (int i = 0; i < config.concurrency; ++i) {
+      const auto& state = request_states[static_cast<size_t>(i)];
+      std::cout << ", ttft_ms=" << std::max(0.0, state.first_token_ms)
+                << ", itl_p50_ms=" << Percentile(state.inter_token_latency_ms, 50.0);
+    }
+    std::cout << std::endl;
 
     if (is_warmup) {
       continue;
