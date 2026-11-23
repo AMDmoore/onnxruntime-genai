@@ -31,8 +31,8 @@ void ScenarioBase::ValidateConfig(const ScenarioConfig& config) const {
   if (config.generation_tokens < 1) {
     throw std::invalid_argument("generation_tokens must be >= 1.");
   }
-  if (config.measured_runs < 1) {
-    throw std::invalid_argument("measured_runs must be >= 1.");
+  if (config.measured_runs < 0) {
+    throw std::invalid_argument("measured_runs must be >= 0.");
   }
 }
 
