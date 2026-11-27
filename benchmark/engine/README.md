@@ -142,6 +142,7 @@ Each config is a list of scenario entries:
 | `execution_provider` | e.g. `cuda`. |
 | `execution_provider_library` | Path to the provider plugin. Required for `cuda`, registered once per process. |
 | `generation_tokens` | Tokens generated per request. |
+| `force_generation_tokens` | Optional, default `false`. `decode_baseline` only. When `true`, each turn sets a minimum of `generation_tokens` generated tokens, so an end-of-sequence token cannot end a request early. Without it, a request that finishes early fails the run. The execution backend must support a per-turn minimum; otherwise the turn is rejected. |
 
 `long_prefill` and `mixed_workload` truncate a RULER prompt that would leave no room for generation
 within the model-configured session limit, reporting both requested and actual token counts.

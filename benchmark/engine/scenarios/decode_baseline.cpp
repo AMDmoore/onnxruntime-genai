@@ -85,9 +85,6 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
   const char* progress_env = std::getenv("ENGINE_BENCH_PROGRESS");
   const int progress_level = progress_env != nullptr ? std::atoi(progress_env) : 0;
   const bool progress_logging = progress_level >= 1;
-  // ENGINE_BENCH_MIN_TOKENS=1 suppresses EOS until generation_tokens are produced.
-  const char* min_tokens_env = std::getenv("ENGINE_BENCH_MIN_TOKENS");
-  const bool force_min_tokens = min_tokens_env != nullptr && min_tokens_env[0] == '1';
   // ENGINE_BENCH_PRINT_TOKENS=1 prints the generated token ids of each turn.
   const char* print_tokens_env = std::getenv("ENGINE_BENCH_PRINT_TOKENS");
   const bool print_tokens = print_tokens_env != nullptr && print_tokens_env[0] == '1';
@@ -180,7 +177,7 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
       if (engineResources.uses_dynamic_batching) {
         turn_options.back()->SetSeed(kRandomSeed);
       }
-      if (force_min_tokens) {
+      if (config.force_generation_tokens) {
         turn_options.back()->SetMinGeneratedTokens(static_cast<uint64_t>(config.generation_tokens));
       }
       requests.back()->BeginTurn(
@@ -305,7 +302,8 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
     for (int i = 0; i < config.concurrency; ++i) {
       const auto& state = request_states[static_cast<size_t>(i)];
       std::cout << ", ttft_ms=" << std::max(0.0, state.first_token_ms)
-                << ", itl_p50_ms=" << Percentile(state.inter_token_latency_ms, 50.0);
+                << ", itl_p50_ms=" << Percentile(state.inter_token_latency_ms, 50.0)
+                << ", itl_mean_ms=" << Mean(state.inter_token_latency_ms);
     }
     std::cout << std::endl;
 
@@ -327,6 +325,7 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
       const bool completed = actual_generated == static_cast<size_t>(config.generation_tokens);
       output.requests.push_back(
           {measured_run_index * config.concurrency + i, ttft_ms, Percentile(request_samples, 50.0), completed});
+      output.requests.back().inter_token_latency_mean_ms = Mean(request_samples);
 
       // Summary ITL percentiles are token-weighted: each inter-token gap contributes one sample.
       inter_token_latency_values.insert(
@@ -342,6 +341,7 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
   output.ttft_p95_ms = Percentile(ttft_values, 95.0);
   output.inter_token_latency_p50_ms = Percentile(inter_token_latency_values, 50.0);
   output.inter_token_latency_p95_ms = Percentile(inter_token_latency_values, 95.0);
+  output.inter_token_latency_mean_ms = Mean(inter_token_latency_values);
   output.peak_device_memory_mb = BytesToMb(memory.PeakDeviceBytes());
   output.steady_state_device_memory_mb = BytesToMb(memory.SteadyStateDeviceBytes());
 
@@ -355,6 +355,7 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
   std::cout << tag << "Execute complete: ttft_p50_ms=" << output.ttft_p50_ms
             << ", ttft_p95_ms=" << output.ttft_p95_ms
             << ", inter_token_latency_p50_ms=" << output.inter_token_latency_p50_ms
+            << ", inter_token_latency_mean_ms=" << output.inter_token_latency_mean_ms.value_or(0.0)
             << ", inter_token_latency_p95_ms=" << output.inter_token_latency_p95_ms
             << std::endl;
 
