@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/preprocessing/word_piece_compat.h"
+#include "ortx_tokenizer.h"
 
 #include <cstddef>
 #include <optional>
